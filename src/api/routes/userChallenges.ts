@@ -1,13 +1,20 @@
 import * as express from 'express'
 import { syncHandler, AuthenticatedRequest } from './utils'
 import { tokenAuth, tryy, onlyIfAuth } from './middlewares'
-import { UserChallengeModel as UserChallengeModel } from '../../models/creatorChallenge'
+import { SERVER_ONLY_FIELDS, UserChallengeModel as UserChallengeModel } from '../../models/creatorChallenge'
+
+/** The community publication and its counters are only written by the community routes. */
+const clientFields = (body: any) => {
+  const fields = { ...body }
+  SERVER_ONLY_FIELDS.forEach(field => delete fields[field])
+  return fields
+}
 
 const router = express.Router()
 
 router.post('/userChallenge', tryy(tokenAuth), onlyIfAuth, syncHandler(async (req: AuthenticatedRequest, res) => {
   const { user, body } = req
-  res.json(await createUserChallenge(body, user))
+  res.json(await createUserChallenge(clientFields(body), user))
 }))
 
 router.get('/userChallenge/:sharedId', (async (req: AuthenticatedRequest, res) => {
@@ -19,7 +26,7 @@ router.get('/userChallenge/:sharedId', (async (req: AuthenticatedRequest, res) =
 router.put('/userChallenge/:sharedId', tryy(tokenAuth), onlyIfAuth, syncHandler(async (req: AuthenticatedRequest, res) => {
   const { sharedId } = req.params as any
   const { user, body } = req
-  res.json(await upsertChallenge(sharedId, user, body))
+  res.json(await upsertChallenge(sharedId, user, clientFields(body)))
 }))
 
 

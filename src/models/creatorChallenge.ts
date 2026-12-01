@@ -24,6 +24,31 @@ type Assesments = {
 
 type DecompositionAssessment = { maxProgramLength: number }
 
+/** Teaching concepts a published challenge works on (same six as the 2019 community). Translated by the app. */
+export const COMMUNITY_CATEGORIES = ['basicMoves', 'procedures', 'repetitions', 'alternatives', 'sensors', 'values'] as const
+export const COMMUNITY_DIFFICULTIES = ['introductory', 'intermediate', 'advanced'] as const
+export type CommunityCategory = typeof COMMUNITY_CATEGORIES[number]
+export type CommunityDifficulty = typeof COMMUNITY_DIFFICULTIES[number]
+
+/** Present only while the challenge is published in the community. */
+export type Publication = {
+    categories: CommunityCategory[]
+    difficulty: CommunityDifficulty
+    publishedAt: Date
+}
+
+/** Counters kept by the server; clients can never write them. Missing counters mean 0. */
+export type CommunityStats = {
+    ratingAvg?: number
+    ratingCount?: number
+    commentCount?: number
+    plays?: number
+    downloads?: number
+}
+
+/** Fields a client may never set through the challenge body. */
+export const SERVER_ONLY_FIELDS = ['_id', 'user', 'publication', 'community'] as const
+
 @modelOptions({ schemaOptions: { collection: 'userChallenges' }, options: { allowMixed: Severity.ALLOW } })
 export class UserChallenge {
     @prop({ required: true, unique: true })
@@ -52,6 +77,11 @@ export class UserChallenge {
     assesments: Assesments
     @prop({ ref: () => User })
     user: Ref<User>
+    // Stored like the other nested fields of this model (mixed), so updates with dotted paths keep every field.
+    @prop()
+    publication?: Publication
+    @prop()
+    community?: CommunityStats
 }
 
 
