@@ -42,6 +42,7 @@ export type CommunityStats = {
     ratingAvg?: number
     ratingCount?: number
     commentCount?: number
+    favoriteCount?: number
     plays?: number
     downloads?: number
 }

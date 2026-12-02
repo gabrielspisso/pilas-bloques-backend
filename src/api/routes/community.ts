@@ -4,7 +4,8 @@ import { syncHandler, AuthenticatedRequest, RequestHandler } from './utils'
 import { tokenAuth, tryy } from './middlewares'
 import { ClientError, EntityNotFound, HttpCodeError, Unauthorized } from './errorHandlers'
 import { COMMUNITY_CATEGORIES, COMMUNITY_DIFFICULTIES, UserChallenge, UserChallengeModel } from '../../models/creatorChallenge'
-import { CommunityComment, CommunityCommentModel, CommunityRatingModel, MAX_COMMENT_LENGTH } from '../../models/community'
+import { CommunityComment, CommunityCommentModel, CommunityFavoriteModel, CommunityRatingModel, MAX_COMMENT_LENGTH } from '../../models/community'
+import { relevanceExpression } from './communityRanking'
 import { User, UserModel } from '../../models/user'
 
 /**
@@ -48,11 +49,19 @@ const statsOf = (challenge: Partial<UserChallenge>) => ({
   ratingAvg: challenge.community?.ratingAvg || 0,
   ratingCount: challenge.community?.ratingCount || 0,
   commentCount: challenge.community?.commentCount || 0,
+  favoriteCount: challenge.community?.favoriteCount || 0,
   plays: challenge.community?.plays || 0,
   downloads: challenge.community?.downloads || 0
 })
 
-const summaryOf = (challenge: any, author: Author) => ({
+/** Which of these challenges the user marked as favorite (nobody, if there is no session). */
+const favoritesOf = async (user: any, sharedIds: string[]): Promise<Set<string>> => {
+  if (!user || !sharedIds.length) return new Set()
+  const favorites = await CommunityFavoriteModel.find({ user: user._id, challenge: { $in: sharedIds } }).select('challenge').lean().exec()
+  return new Set(favorites.map(favorite => favorite.challenge))
+}
+
+const summaryOf = (challenge: any, author: Author, isFavorite = false) => ({
   sharedId: challenge.sharedId,
   title: challenge.title,
   description: (challenge.statement?.description || '').slice(0, 200),
@@ -63,6 +72,7 @@ const summaryOf = (challenge: any, author: Author) => ({
   difficulty: challenge.publication?.difficulty || null,
   publishedAt: challenge.publication?.publishedAt || null,
   published: !!challenge.publication,
+  isFavorite,
   author,
   stats: statsOf(challenge)
 })
@@ -105,8 +115,51 @@ const intParam = (value: unknown, fallback: number, min: number, max: number) =>
 
 // ---------- Discovering ----------
 
-router.get('/community/challenges', syncHandler(async (req, res) => {
-  const { q, category, difficulty, scene, sort } = req.query
+const DAY_MS = 24 * 60 * 60 * 1000
+/** Tabs of the explore page: published in the last N days. Anything else means "all time". */
+const PERIOD_DAYS: Record<string, number> = { month: 30, year: 365 }
+const SORTS = ['relevance', 'recent', 'oldest', 'rating', 'popular'] as const
+
+const sortStages = (sort: unknown): any[] => {
+  const wanted = oneOf(sort, SORTS) || 'relevance'
+  const newest = { 'publication.publishedAt': -1, _id: -1 }
+  switch (wanted) {
+    case 'recent': return [{ $sort: newest }]
+    case 'oldest': return [{ $sort: { 'publication.publishedAt': 1, _id: 1 } }]
+    case 'rating': return [{ $sort: { 'community.ratingAvg': -1, 'community.ratingCount': -1, ...newest } }]
+    case 'popular': return [
+      { $addFields: { popularity: { $add: [{ $ifNull: ['$community.plays', 0] }, { $ifNull: ['$community.downloads', 0] }] } } },
+      { $sort: { popularity: -1, ...newest } }
+    ]
+    default: return [
+      { $addFields: { relevance: relevanceExpression() } },
+      { $sort: { relevance: -1, ...newest } }
+    ]
+  }
+}
+
+/** Runs an aggregation that ends in challenges and answers one page of them, as summaries. */
+const challengePage = async (model: { aggregate: (pipeline: any[]) => any }, pipeline: any[], page: number, pageSize: number, user?: any) => {
+  const [result] = await model.aggregate([
+    ...pipeline,
+    { $facet: { items: [{ $skip: page * pageSize }, { $limit: pageSize }], total: [{ $count: 'count' }] } }
+  ]).exec()
+
+  const items: any[] = result?.items || []
+  const [authors, favorites] = await Promise.all([
+    authorsById(items.map(item => item.user)),
+    favoritesOf(user, items.map(item => item.sharedId))
+  ])
+  return {
+    items: items.map(item => summaryOf(item, authors.get(String(item.user)) || authorOf(null), favorites.has(item.sharedId))),
+    total: result?.total?.[0]?.count || 0,
+    page,
+    pageSize
+  }
+}
+
+router.get('/community/challenges', optionalAuth, syncHandler(async (req: AuthenticatedRequest, res) => {
+  const { q, category, difficulty, scene, sort, period } = req.query
   const page = intParam(req.query.page, 0, 0, 10_000)
   const pageSize = intParam(req.query.limit, DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
 
@@ -121,44 +174,27 @@ router.get('/community/challenges', syncHandler(async (req, res) => {
   const wantedDifficulty = oneOf(difficulty, COMMUNITY_DIFFICULTIES)
   if (wantedDifficulty) match['publication.difficulty'] = wantedDifficulty
   if (typeof scene === 'string' && scene) match['scene.type'] = scene
+  const days = typeof period === 'string' ? PERIOD_DAYS[period] : undefined
+  if (days) match['publication.publishedAt'] = { $gte: new Date(Date.now() - days * DAY_MS) }
 
-  const order: Record<string, any> = {
-    recent: { 'publication.publishedAt': -1 },
-    popular: { popularity: -1, 'publication.publishedAt': -1 },
-    rating: { 'community.ratingAvg': -1, 'community.ratingCount': -1, 'publication.publishedAt': -1 }
-  }
-  const sortBy = order[typeof sort === 'string' && order[sort] ? sort : 'recent']
-
-  const [result] = await UserChallengeModel.aggregate([
-    { $match: match },
-    { $addFields: { popularity: { $add: [{ $ifNull: ['$community.plays', 0] }, { $ifNull: ['$community.downloads', 0] }] } } },
-    { $sort: sortBy },
-    { $facet: { items: [{ $skip: page * pageSize }, { $limit: pageSize }], total: [{ $count: 'count' }] } }
-  ]).exec()
-
-  const items: any[] = result?.items || []
-  const authors = await authorsById(items.map(item => item.user))
-  res.json({
-    items: items.map(item => summaryOf(item, authors.get(String(item.user)) || authorOf(null))),
-    total: result?.total?.[0]?.count || 0,
-    page,
-    pageSize
-  })
+  res.json(await challengePage(UserChallengeModel, [{ $match: match }, ...sortStages(sort)], page, pageSize, req.user))
 }))
 
 router.get('/community/mine', optionalAuth, requireUser, syncHandler(async (req: AuthenticatedRequest, res) => {
   const challenges = await UserChallengeModel.find({ user: req.user._id }).sort({ _id: -1 }).lean().exec()
   const author = authorOf(req.user)
-  res.json({ items: challenges.map(challenge => summaryOf(challenge, author)) })
+  const favorites = await favoritesOf(req.user, challenges.map(challenge => challenge.sharedId))
+  res.json({ items: challenges.map(challenge => summaryOf(challenge, author, favorites.has(challenge.sharedId))) })
 }))
 
 router.get('/community/challenges/:sharedId', optionalAuth, syncHandler(async (req: AuthenticatedRequest, res) => {
   const challenge = await findPublished(req.params.sharedId)
   const owner = await UserModel.findById(challenge.user).select('profile').lean().exec()
   const rating = req.user ? await CommunityRatingModel.findOne({ challenge: challenge.sharedId, user: req.user._id }).lean().exec() : null
+  const favorites = await favoritesOf(req.user, [challenge.sharedId])
   res.json({
     challenge: serializedChallenge(challenge.toObject()),
-    ...summaryOf(challenge.toObject(), authorOf(owner)),
+    ...summaryOf(challenge.toObject(), authorOf(owner), favorites.has(challenge.sharedId)),
     isOwner: sameId(challenge.user, req.user),
     myRating: rating?.stars || null
   })
@@ -224,6 +260,41 @@ router.put('/community/challenges/:sharedId/rating', optionalAuth, requireUser, 
   const ratingCount = aggregate?.count || 0
   await UserChallengeModel.updateOne({ _id: challenge._id }, { $set: { 'community.ratingAvg': ratingAvg, 'community.ratingCount': ratingCount } }).exec()
   res.json({ ratingAvg, ratingCount, myRating: stars })
+}))
+
+// ---------- Favorites ----------
+
+const recountFavorites = async (challenge: ChallengeDoc) => {
+  const favoriteCount = await CommunityFavoriteModel.countDocuments({ challenge: challenge.sharedId }).exec()
+  await UserChallengeModel.updateOne({ _id: challenge._id }, { $set: { 'community.favoriteCount': favoriteCount } }).exec()
+  return favoriteCount
+}
+
+router.put('/community/challenges/:sharedId/favorite', optionalAuth, requireUser, syncHandler(async (req: AuthenticatedRequest, res) => {
+  const challenge = await findPublished(req.params.sharedId)
+  await CommunityFavoriteModel.updateOne({ challenge: challenge.sharedId, user: req.user._id }, { $setOnInsert: { challenge: challenge.sharedId, user: req.user._id } }, { upsert: true }).exec()
+  res.json({ isFavorite: true, favoriteCount: await recountFavorites(challenge) })
+}))
+
+// Removing works even if the challenge stopped being published.
+router.delete('/community/challenges/:sharedId/favorite', optionalAuth, requireUser, syncHandler(async (req: AuthenticatedRequest, res) => {
+  const challenge = await findChallenge(req.params.sharedId)
+  await CommunityFavoriteModel.deleteOne({ challenge: challenge.sharedId, user: req.user._id }).exec()
+  res.json({ isFavorite: false, favoriteCount: await recountFavorites(challenge) })
+}))
+
+/** The favorites of the user, the latest marked first. Challenges that are no longer published are left out. */
+router.get('/community/favorites', optionalAuth, requireUser, syncHandler(async (req: AuthenticatedRequest, res) => {
+  const page = intParam(req.query.page, 0, 0, 10_000)
+  const pageSize = intParam(req.query.limit, DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE)
+  res.json(await challengePage(CommunityFavoriteModel, [
+    { $match: { user: req.user._id } },
+    { $lookup: { from: 'userChallenges', localField: 'challenge', foreignField: 'sharedId', as: 'found' } },
+    { $unwind: '$found' },
+    { $match: { 'found.publication': { $exists: true } } },
+    { $replaceRoot: { newRoot: { $mergeObjects: ['$found', { favoritedAt: '$createdAt' }] } } },
+    { $sort: { favoritedAt: -1, _id: -1 } }
+  ], page, pageSize, req.user))
 }))
 
 // ---------- Comments ----------
