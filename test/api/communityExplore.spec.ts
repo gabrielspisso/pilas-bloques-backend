@@ -166,6 +166,60 @@ describeApi('Community explore', (request, { authenticated, token }) => {
     })
   })
 
+  describe('ownership', () => {
+    test('each challenge says if the viewer is its author', async () => {
+      const own = await published('mío')
+      const other = await otherUser('ajena')
+      const theirs = await published('de otra', { userToken: other })
+
+      const asAuthor = (await request().get(authenticate('/community/challenges', token())).expect(200)).body.items
+      const asOther = (await request().get(authenticate('/community/challenges', other)).expect(200)).body.items
+      const anonymous = (await request().get('/community/challenges').expect(200)).body.items
+      const flags = (items: any[]) => items.reduce((all, item) => ({ ...all, [item.sharedId]: item.isMine }), {})
+
+      expect(flags(asAuthor)).toEqual({ [own]: true, [theirs]: false })
+      expect(flags(asOther)).toEqual({ [own]: false, [theirs]: true })
+      expect(flags(anonymous)).toEqual({ [own]: false, [theirs]: false })
+    })
+
+    test('the detail, the favorites and "mine" agree', async () => {
+      const own = await published('mío')
+      await request().put(authenticate(`/community/challenges/${own}/favorite`, token())).expect(200)
+
+      const detail = await request().get(authenticate(`/community/challenges/${own}`, token())).expect(200)
+      const favorites = await request().get(`/community/favorites?access_token=${token()}`).expect(200)
+      const mine = await request().get(authenticate('/community/mine', token())).expect(200)
+
+      expect(detail.body.isMine).toBe(true)
+      expect(favorites.body.items[0].isMine).toBe(true)
+      expect(mine.body.items[0].isMine).toBe(true)
+    })
+
+    test('editing a published challenge keeps it published', async () => {
+      const own = await published('antes')
+      const before = (await request().get(`/community/challenges/${own}`).expect(200)).body
+
+      await request().put(authenticate(`/userChallenge/${own}`, token()))
+        .send({ ...challengeJson('después'), sharedId: own }).expect(200)
+
+      const after = (await request().get(`/community/challenges/${own}`).expect(200)).body
+      expect(after.title).toBe('después')
+      expect(after.categories).toEqual(before.categories)
+      expect(after.difficulty).toBe(before.difficulty)
+      expect(after.publishedAt).toBe(before.publishedAt)
+    })
+
+    test('someone else saving over it does not change it: they get a copy', async () => {
+      const own = await published('original')
+      const other = await otherUser('copista')
+
+      const copy = (await request().put(authenticate(`/userChallenge/${own}`, other)).send(challengeJson('copia')).expect(200)).body
+
+      expect(copy.sharedId).not.toBe(own)
+      expect((await request().get(`/community/challenges/${own}`).expect(200)).body.title).toBe('original')
+    })
+  })
+
   describe('favorites', () => {
     let sharedId: string
     let author: string

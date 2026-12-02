@@ -61,7 +61,7 @@ const favoritesOf = async (user: any, sharedIds: string[]): Promise<Set<string>>
   return new Set(favorites.map(favorite => favorite.challenge))
 }
 
-const summaryOf = (challenge: any, author: Author, isFavorite = false) => ({
+const summaryOf = (challenge: any, author: Author, isFavorite = false, isMine = false) => ({
   sharedId: challenge.sharedId,
   title: challenge.title,
   description: (challenge.statement?.description || '').slice(0, 200),
@@ -73,6 +73,8 @@ const summaryOf = (challenge: any, author: Author, isFavorite = false) => ({
   publishedAt: challenge.publication?.publishedAt || null,
   published: !!challenge.publication,
   isFavorite,
+  /** The viewer is the author: the app offers to edit it. */
+  isMine,
   author,
   stats: statsOf(challenge)
 })
@@ -151,7 +153,7 @@ const challengePage = async (model: { aggregate: (pipeline: any[]) => any }, pip
     favoritesOf(user, items.map(item => item.sharedId))
   ])
   return {
-    items: items.map(item => summaryOf(item, authors.get(String(item.user)) || authorOf(null), favorites.has(item.sharedId))),
+    items: items.map(item => summaryOf(item, authors.get(String(item.user)) || authorOf(null), favorites.has(item.sharedId), sameId(item.user, user))),
     total: result?.total?.[0]?.count || 0,
     page,
     pageSize
@@ -184,7 +186,7 @@ router.get('/community/mine', optionalAuth, requireUser, syncHandler(async (req:
   const challenges = await UserChallengeModel.find({ user: req.user._id }).sort({ _id: -1 }).lean().exec()
   const author = authorOf(req.user)
   const favorites = await favoritesOf(req.user, challenges.map(challenge => challenge.sharedId))
-  res.json({ items: challenges.map(challenge => summaryOf(challenge, author, favorites.has(challenge.sharedId))) })
+  res.json({ items: challenges.map(challenge => summaryOf(challenge, author, favorites.has(challenge.sharedId), true)) })
 }))
 
 router.get('/community/challenges/:sharedId', optionalAuth, syncHandler(async (req: AuthenticatedRequest, res) => {
@@ -194,7 +196,7 @@ router.get('/community/challenges/:sharedId', optionalAuth, syncHandler(async (r
   const favorites = await favoritesOf(req.user, [challenge.sharedId])
   res.json({
     challenge: serializedChallenge(challenge.toObject()),
-    ...summaryOf(challenge.toObject(), authorOf(owner), favorites.has(challenge.sharedId)),
+    ...summaryOf(challenge.toObject(), authorOf(owner), favorites.has(challenge.sharedId), sameId(challenge.user, req.user)),
     isOwner: sameId(challenge.user, req.user),
     myRating: rating?.stars || null
   })
