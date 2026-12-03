@@ -26,5 +26,16 @@ export class CommunityComment {
     createdAt?: Date
 }
 
+/** A user's favorite challenges (the challenge is referenced by its sharedId). */
+@modelOptions({ schemaOptions: { collection: 'communityFavorites', timestamps: true } })
+@index({ challenge: 1, user: 1 }, { unique: true })
+export class CommunityFavorite {
+    @prop({ required: true, index: true })
+    challenge: string
+    @prop({ ref: () => User, required: true, index: true })
+    user: Ref<User>
+}
+
 export const CommunityRatingModel = getModelForClass(CommunityRating)
 export const CommunityCommentModel = getModelForClass(CommunityComment)
+export const CommunityFavoriteModel = getModelForClass(CommunityFavorite)
